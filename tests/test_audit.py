@@ -5,7 +5,7 @@
 """
 import concurrent.futures, json, os, sys, urllib.request, urllib.error
 
-BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8080") + "/api"
+BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8080") + "/api/v1"
 from datetime import datetime, timedelta
 # 活动时间取相对日期，避免写死日期过期导致创建被拒（2026-11-08 首次过期：截止 11-07 已过）。
 # 形状与旧写死值一致：截止=明天 20:00，开始=后天 20:00，结束=后天 22:00。
@@ -18,24 +18,30 @@ results = []
 def check(name, cond, detail=""):
     results.append(bool(cond)); print(("PASS" if cond else "FAIL"), "-", name, str(detail)[:400])
 def req(method, path, token=None, body=None):
-    """返回 (http_status, json_or_text)。"""
+    """v1 统一返回体：返回 (http_status, data)；data 注入兼容键 ok/error，尽量不改原断言。"""
     r = urllib.request.Request(BASE + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})})
     try:
         with urllib.request.urlopen(r) as resp:
-            return resp.status, json.loads(resp.read())
+            status, env = resp.status, json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        try: return e.code, json.loads(e.read())
-        except Exception: return e.code, {"error": "non-json"}
+        status = e.code
+        try: env = json.loads(e.read())
+        except Exception: return status, {"ok": False, "error": "non-json"}
     except Exception as e:
-        return 0, {"error": str(e)}
-def login(a, p="123456"):
+        return 0, {"ok": False, "error": str(e)}
+    d = env.get("data")
+    out = dict(d) if isinstance(d, dict) else {}
+    out["ok"] = bool(env.get("success"))
+    out["error"] = env.get("message")
+    return status, out
+def login(a, p="Dazi@2026!"):
     s, d = req("POST", "/login", body={"account": a, "password": p})
     assert d.get("ok"), d; return d["token"]
-def my(t): return req("GET", "/my", token=t)[1]
+def my(t): return req("GET", "/my?pageSize=100", token=t)[1]
 def mine_for(t, aid):
-    rows = [p for p in my(t) if p["activity_id"] == aid]; return rows[0] if rows else None
+    rows = [p for p in my(t).get("items", []) if p["activity_id"] == aid]; return rows[0] if rows else None
 def make_activity(tok, title, cap=2):
     s, d = req("POST", "/activities", token=tok, body={
         "title": title, "category": "其他", "description": "审计测试",
@@ -48,16 +54,16 @@ try:
     org = login("organizer")
 except Exception:
     # 空库极端情况：先注册一个账号再登录（reset 修复后也需要这个分支）
-    req("POST", "/register", body={"account": "auditboot", "password": "12345678", "nickname": "审计"})
-    org = login("auditboot", "12345678")
+    req("POST", "/register", body={"account": "auditboot", "password": "a12345678", "nickname": "审计"})
+    org = login("auditboot", "a12345678")
 s, _ = req("POST", "/demo/reset", token=org)
 print("reset with token:", s)
 org = login("organizer")
 
 # --- 1. 注册：昵称超长应报昵称错误，而不是“账号已存在” ---
-s, d = req("POST", "/register", body={"account": "auditlong1", "password": "12345678", "nickname": "x" * 31})
+s, d = req("POST", "/register", body={"account": "auditlong1", "password": "a12345678", "nickname": "x" * 31})
 check("A1 注册昵称31字应400且不误报账号已存在", s == 400 and "账号已存在" not in str(d.get("error")), (s, d))
-s, d = req("POST", "/register", body={"account": "auditlong1", "password": "12345678", "nickname": "x" * 31})
+s, d = req("POST", "/register", body={"account": "auditlong1", "password": "a12345678", "nickname": "x" * 31})
 check("A1b 第二次同样注册仍不误报账号已存在（未产生脏数据）", s == 400 and "账号已存在" not in str(d.get("error")), (s, d))
 
 # --- 2. 创建活动：非法入参应400，而不是500 ---
@@ -95,15 +101,17 @@ deadlock_hits = 0; rounds = 0
 for rnd in range(12):
     aid = make_activity(org, f"死锁测试-{rnd}", cap=1)
     t1, t2 = login("demo01"), login("demo02")
-    req("POST", f"/activities/{aid}/signup", token=t1)  # demo01 正式
-    req("POST", f"/activities/{aid}/signup", token=t2)  # demo02 候补
+    # 阶段一时间冲突检测：12 轮活动时间相同，demo01/02 会与上一轮正式参与重叠；
+    # 带 confirmConflict 保持原并发场景可执行，断言本身不动。
+    req("POST", f"/activities/{aid}/signup", token=t1, body={"confirmConflict": True})  # demo01 正式
+    req("POST", f"/activities/{aid}/signup", token=t2, body={"confirmConflict": True})  # demo02 候补
     p1 = mine_for(t1, aid)
     req("POST", f"/participations/{p1['id']}/withdraw", token=t1)  # demo02 被邀请
     m2 = mine_for(t2, aid)
     inv, part = m2["invitation_id"], m2["id"]
     assert inv and m2["status"] == "INVITED", m2
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        f_acc = ex.submit(req, "POST", f"/invitations/{inv}/accept", t2)
+        f_acc = ex.submit(req, "POST", f"/invitations/{inv}/accept", t2, {"confirmConflict": True})
         f_wd = ex.submit(req, "POST", f"/participations/{part}/withdraw", t2)
         sa, da = f_acc.result(); sw, dw = f_wd.result()
     rounds += 1
@@ -113,14 +121,14 @@ for rnd in range(12):
 check("A7 接受与退出并发12轮不应出现500（死锁）", deadlock_hits == 0, f"500轮数={deadlock_hits}/{rounds}")
 
 # --- 5. 演示重置后旧 token 是否可冒用新注册用户 ---
-s, _ = req("POST", "/register", body={"account": "audituserA", "password": "12345678", "nickname": "A"})
-tokA = login("audituserA", "12345678")
+s, _ = req("POST", "/register", body={"account": "audituserA", "password": "a12345678", "nickname": "A"})
+tokA = login("audituserA", "a12345678")
 s, meA = req("GET", "/me", token=tokA)
 old_id = meA["user"]["id"]
 req("POST", "/demo/reset", token=org)  # 修复前：无需 token 也能重置；修复后：需登录
 # 重新登录组织者（修复后旧 token 已失效，必须重新登录）
 org = login("organizer")
-s, _ = req("POST", "/register", body={"account": "audituserB", "password": "12345678", "nickname": "B"})
+s, _ = req("POST", "/register", body={"account": "audituserB", "password": "a12345678", "nickname": "B"})
 s, meB = req("GET", "/me", token=tokA)
 check("A8 重置后旧token不应冒用新用户", not (s == 200 and meB.get("user", {}).get("account") == "audituserB"),
       f"旧token调用 /me: status={s} user={meB.get('user')} (旧id={old_id})")
@@ -129,8 +137,8 @@ check("A9 匿名调用演示重置应被拒绝", s in (400, 401, 403), f"status=
 org = login("organizer")
 
 # --- 6. 停用账号后旧 token 是否仍可操作 ---
-req("POST", "/register", body={"account": "auditdis", "password": "12345678", "nickname": "D"})
-tokD = login("auditdis", "12345678")
+req("POST", "/register", body={"account": "auditdis", "password": "a12345678", "nickname": "D"})
+tokD = login("auditdis", "a12345678")
 # 把该账号置为 DISABLED（仅改测试账号，不动其他数据）。
 # 测试脚手架按 BASE_URL 端口选数据库客户端：8080 走 psql（PG），8081 走
 # mysql 客户端经 socket 以 root 连 MySQL（本机空密码，不写任何密码进文件）。
@@ -152,7 +160,7 @@ s, d = req("POST", "/activities", token=tokD, body={
     "title": "停用账号创建", "category": "其他", "description": "", "conditions": "", "location": "线上", "capacity": 2,
     "deadline": DEADLINE, "start_time": START, "end_time": END})
 check("A10 停用账号的旧token不应再创建活动", s in (400, 401, 403), (s, d))
-s, d = req("POST", "/login", body={"account": "auditdis", "password": "12345678"})
+s, d = req("POST", "/login", body={"account": "auditdis", "password": "a12345678"})
 check("A10b 停用账号重新登录应失败（既有行为对照）", d.get("ok") is False, (s, d))
 
 # --- 7. 不存在记录应400而不是500 ---
